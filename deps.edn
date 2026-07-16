@@ -3,13 +3,16 @@
  :deps {org.clojure/clojure            {:mvn/version "1.12.0"}
 
         ;; Datahike for persistent storage
-        org.replikativ/datahike         {:mvn/version "0.7.1647"}
+        ;; store-ref blob support is currently developed in the sibling
+        ;; datahike checkout. Pin this back to the first release containing
+        ;; :db.type/store-ref before publishing briefkasten.
+        org.replikativ/datahike         {:local/root "../datahike"}
 
         ;; Scriptum — COW Lucene indices for fulltext search
-        org.replikativ/scriptum         {:mvn/version "0.1.18"}
+        org.replikativ/scriptum         {:mvn/version "0.1.27"}
 
         ;; Yggdrasil — unified CoW versioning (pullback over datahike × scriptum)
-        org.replikativ/yggdrasil        {:mvn/version "0.2.19"}
+        org.replikativ/yggdrasil        {:mvn/version "0.3.36"}
 
         ;; IMAP reading
         io.forward/clojure-mail         {:mvn/version "1.0.8"}

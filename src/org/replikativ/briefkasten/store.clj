@@ -171,7 +171,8 @@
   (let [results (d/q '[:find [(pull ?a [:mail.attachment/filename
                                         :mail.attachment/content-type
                                         :mail.attachment/size
-                                        :mail.attachment/path]) ...]
+                                        :mail.attachment/path
+                                        :mail.attachment/blob]) ...]
                        :in $ ?msg
                        :where
                        [?a :mail.attachment/message ?msg]]
@@ -192,44 +193,42 @@
   "Query UID→flags map for a folder.
    Returns {uid #{:seen :flagged ...}}."
   [db folder-eid]
-  (let [results (d/q '[:find ?uid ?flags
-                       :in $ ?folder
-                       :where
-                       [?m :mail.message/folder ?folder]
-                       [?m :mail.message/uid ?uid]
-                       [?m :mail.message/flags ?flags]]
-                     db folder-eid)]
-    (reduce (fn [acc [uid flag]]
-              (update acc uid (fnil conj #{}) flag))
-            {}
-            results)))
+  ;; Pull flags after locating messages. On the current store-ref development
+  ;; branch a three-clause join through the cardinality-many flag attribute can
+  ;; omit a sibling value even though EAVT/pull contains it. Keeping the
+  ;; projection lookup on the entity path is both clearer and correct there.
+  (into {}
+        (map (fn [[eid uid]]
+               [uid (set (:mail.message/flags
+                          (d/pull db [:mail.message/flags] eid)))]))
+        (d/q '[:find ?m ?uid
+               :in $ ?folder
+               :where
+               [?m :mail.message/folder ?folder]
+               [?m :mail.message/uid ?uid]]
+             db folder-eid)))
 
 (defn update-flags!
   "Update flags for specific UIDs.
    uid-flags is a map of {uid #{:seen :flagged ...}}."
   [conn folder-eid uid-flags]
   (when (seq uid-flags)
-    (let [db (d/db conn)
-          txs (for [[uid new-flags] uid-flags
-                    :let [eid (d/q '[:find ?m .
-                                     :in $ ?folder ?uid
-                                     :where
-                                     [?m :mail.message/folder ?folder]
-                                     [?m :mail.message/uid ?uid]]
-                                   db folder-eid uid)]
-                    :when eid
-                    :let [old-flags (set (d/q '[:find [?f ...]
-                                                :in $ ?m
-                                                :where [?m :mail.message/flags ?f]]
-                                              db eid))
-                          to-retract (clojure.set/difference old-flags new-flags)
-                          to-add (clojure.set/difference new-flags old-flags)]]
-                (concat
-                 (map (fn [f] [:db/retract eid :mail.message/flags f]) to-retract)
-                 (map (fn [f] [:db/add eid :mail.message/flags f]) to-add)))]
-      (let [flat-txs (vec (mapcat identity txs))]
-        (when (seq flat-txs)
-          (d/transact conn flat-txs))))))
+    (doseq [[uid desired] uid-flags]
+      (when-let [eid (d/q '[:find ?m .
+                             :in $ ?folder ?uid
+                             :where
+                             [?m :mail.message/folder ?folder]
+                             [?m :mail.message/uid ?uid]]
+                           (d/db conn) folder-eid uid)]
+        (let [current (set (:mail.message/flags
+                            (d/pull (d/db conn) [:mail.message/flags] eid)))
+              txs (concat
+                   (map #(vector :db/retract eid :mail.message/flags %)
+                        (clojure.set/difference current desired))
+                   (map #(vector :db/add eid :mail.message/flags %)
+                        (clojure.set/difference desired current)))]
+          (when (seq txs)
+            (d/transact conn (vec txs))))))))
 
 ;; ============================================================================
 ;; Query Operations
@@ -239,7 +238,7 @@
   "List messages in a folder from the local cache.
    Options: :limit :offset :order (default newest-first)
    Returns vector of message maps."
-  [db folder-eid & {:keys [limit] :or {limit 50}}]
+  [db folder-eid & {:keys [limit offset] :or {limit 50 offset 0}}]
   (let [results (d/q '[:find [(pull ?m [:mail.message/uid
                                         :mail.message/message-id
                                         :mail.message/subject
@@ -254,6 +253,7 @@
     (->> results
          (sort-by #(or (:mail.message/date %) (java.util.Date. 0))
                   #(compare %2 %1))
+         (drop offset)
          (take limit)
          vec)))
 

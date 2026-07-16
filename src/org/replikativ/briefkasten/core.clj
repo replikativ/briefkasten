@@ -18,6 +18,7 @@
      (read-message acct {:folder \"INBOX\" :uid 42})
      (close! acct)"
   (:require [org.replikativ.briefkasten.schema :as schema]
+            [org.replikativ.briefkasten.blob :as blob]
             [org.replikativ.briefkasten.store :as store]
             [org.replikativ.briefkasten.imap :as imap]
             [org.replikativ.briefkasten.index :as index]
@@ -104,6 +105,9 @@
           _          (io/make-parents (str data-path "/dummy"))
           ;; Datahike — deterministic UUID from account id for stable reopening
           db-id      (java.util.UUID/nameUUIDFromBytes (.getBytes (str "briefkasten/" (name id))))
+          account-uuid (or (:uuid config)
+                           (java.util.UUID/nameUUIDFromBytes
+                            (.getBytes (str "briefkasten/account/" (name id)) "UTF-8")))
           db-config  {:store {:backend :file :path db-path :id db-id}
                       :schema-flexibility :write
                       :keep-history? true}
@@ -118,17 +122,21 @@
           ;; Store account entity
           _          (d/transact conn [(schema/account-entity
                                         {:id        id
+                                         :uuid      account-uuid
                                          :email     email
                                          :imap-host (:host imap)
                                          :imap-port (:port imap)
                                          :smtp-host (:host smtp)
                                          :smtp-port (:port smtp)})])]
       (let [handle {:id          id
+                    :uuid        account-uuid
                     :conn        conn
                     :writer      writer
                     :imap-config imap
                     :smtp-config smtp
                     :data-path   data-path
+                    :content-store (or (:content-store config)
+                                       (blob/file-store (str data-path "/blobs")))
                     :config      config}]
         (assoc handle :composite (ver/wrap-account handle))))))
 
@@ -150,12 +158,14 @@
 
    Options:
      :folders — seq of folder names to sync (default: all)"
-  [{:keys [id conn writer imap-config data-path]} & {:keys [folders]}]
+  [{:keys [id conn writer imap-config data-path content-store config]}
+   & {:keys [folders]}]
   (let [imap-store (imap/connect! imap-config)]
     (try
       (sync/sync-account! imap-store conn writer id
                           :folders folders
-                          :data-path data-path)
+                          :data-path (when (:legacy-file-cache? config) data-path)
+                          :content-store content-store)
       (finally
         (imap/disconnect! imap-store)))))
 
@@ -189,11 +199,26 @@
 (defn list-messages
   "List messages in a folder from local cache.
    Options: :limit (default 50)"
-  [{:keys [conn id]} folder-name & {:keys [limit] :or {limit 50}}]
+  [{:keys [conn id]} folder-name & {:keys [limit offset]
+                                    :or {limit 50 offset 0}}]
   (let [db (d/db conn)
         folder-eid (store/get-folder-eid db id folder-name)]
     (when folder-eid
-      (store/list-messages db folder-eid :limit limit))))
+      (store/list-messages db folder-eid :limit limit :offset offset))))
+
+(declare read-message)
+
+(defn raw-message-bytes
+  "Return raw RFC822 bytes for a mirrored message, or nil."
+  [{:keys [content-store] :as account} lookup]
+  (when-let [content-id (:mail.message/raw-blob (read-message account lookup))]
+    (blob/get-bytes content-store content-id)))
+
+(defn attachment-bytes
+  "Return decoded attachment bytes by its content id. Authorization belongs at
+   the hosting application boundary; this library only resolves the account CAS."
+  [{:keys [content-store]} content-id]
+  (blob/get-bytes content-store content-id))
 
 (defn read-message
   "Read a full message by UID or Message-ID.
@@ -202,8 +227,10 @@
   (let [db (d/db conn)
         folder-eid (store/get-folder-eid db id (or folder "INBOX"))]
     (when folder-eid
-      (store/read-message db folder-eid
-                          (select-keys lookup [:uid :message-id])))))
+      (when-let [message (store/read-message db folder-eid
+                                             (select-keys lookup [:uid :message-id]))]
+        (assoc message :mail.message/attachments
+               (store/get-attachments db (:db/id message)))))))
 
 (defn message-count
   "Count messages in a folder."

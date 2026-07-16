@@ -46,7 +46,7 @@
 (defn- apply-new-messages!
   "Fetch and store new messages by UID, in batches.
    Fetches and stores one batch at a time to bound memory usage."
-  [imap-store conn folder-eid writer account-id folder-name new-uids data-path]
+  [imap-store conn folder-eid writer account-id folder-name new-uids data-path content-store]
   (when (seq new-uids)
     (let [total (count new-uids)
           batch-size 50
@@ -59,7 +59,9 @@
              total-errors 0]
         (if-let [uid-batch (first remaining)]
           (let [messages (imap/fetch-messages imap-store folder-name
-                                              (set uid-batch) :data-path data-path)
+                                              (set uid-batch)
+                                              :data-path data-path
+                                              :content-store content-store)
                 {:keys [stored errors]} (store-and-index-batch!
                                          conn folder-eid writer
                                          account-id folder-name messages)
@@ -105,7 +107,7 @@
    parse and store in batches. No separate UID fetch needed.
    Downloads full MIME content, saves .eml + attachments to disk.
    Streams batches directly to datahike+scriptum for visible progress."
-  [imap-store conn folder-eid writer account-id folder-name data-path]
+  [imap-store conn folder-eid writer account-id folder-name data-path content-store]
   (trove/log! {:level :info, :id ::initial-sync
                :data {:folder folder-name}
                :msg (format "[%s] initial sync (full MIME, streaming)..." folder-name)})
@@ -125,6 +127,7 @@
                                                folder-name @total-stored stored errors)})))
         fetched (imap/fetch-all-messages imap-store folder-name
                                          :data-path data-path
+                                         :content-store content-store
                                          :batch-fn batch-fn)]
     {:type    :initial
      :stored  @total-stored
@@ -134,23 +137,24 @@
 (defn full-resync!
   "Full resync: retract all local, re-fetch everything in single pass.
    Called when UIDVALIDITY changes."
-  [imap-store conn folder-eid writer account-id folder-name data-path]
+  [imap-store conn folder-eid writer account-id folder-name data-path content-store]
   (let [retracted (store/retract-folder-messages! conn folder-eid)]
     (index/delete-folder! writer account-id folder-name)
     (let [result (initial-sync! imap-store conn folder-eid writer
-                                account-id folder-name data-path)]
+                                account-id folder-name data-path content-store)]
       (assoc result
              :type :full-resync
              :retracted (or retracted 0)))))
 
 (defn incremental-sync!
   "Incremental sync: two-pass — fetch UIDs to diff, then only fetch changes."
-  [imap-store conn folder-eid writer account-id folder-name data-path]
+  [imap-store conn folder-eid writer account-id folder-name data-path content-store]
   (let [db (d/db conn)
         local-uids (store/get-local-uids db folder-eid)]
     ;; If local is empty, use single-pass initial sync instead
     (if (empty? local-uids)
-      (initial-sync! imap-store conn folder-eid writer account-id folder-name data-path)
+      (initial-sync! imap-store conn folder-eid writer account-id folder-name
+                     data-path content-store)
       (let [remote-uids (imap/fetch-uids imap-store folder-name)
             {:keys [new deleted existing]} (detect-changes remote-uids local-uids)
             _ (trove/log! {:level :info, :id ::incremental-diff
@@ -159,7 +163,7 @@
                            :msg (format "[%s] diff: %d new, %d deleted, %d existing"
                                         folder-name (count new) (count deleted) (count existing))})
             new-result (apply-new-messages! imap-store conn folder-eid writer
-                                            account-id folder-name new data-path)
+                                            account-id folder-name new data-path content-store)
             del-result (apply-deletions! conn folder-eid writer
                                          account-id folder-name deleted)
             flag-result (apply-flag-updates! imap-store conn folder-eid
@@ -173,7 +177,7 @@
 (defn sync-folder!
   "Sync a single IMAP folder.
    Compares UIDVALIDITY to decide between incremental and full resync."
-  [imap-store conn writer account-id folder-name data-path]
+  [imap-store conn writer account-id folder-name data-path & [content-store]]
   (let [folder-eid (store/get-or-create-folder! conn account-id folder-name)
         remote-state (imap/fetch-folder-state imap-store folder-name)
         db (d/db conn)
@@ -183,9 +187,9 @@
                                       (:uidvalidity remote-state)))
         result (if needs-full-resync?
                  (full-resync! imap-store conn folder-eid writer
-                               account-id folder-name data-path)
+                               account-id folder-name data-path content-store)
                  (incremental-sync! imap-store conn folder-eid writer
-                                    account-id folder-name data-path))]
+                                    account-id folder-name data-path content-store))]
     ;; Update sync state
     (store/update-folder-sync-state! conn folder-eid
                                      {:uidvalidity (:uidvalidity remote-state)
@@ -197,12 +201,13 @@
 (defn sync-account!
   "Sync all folders (or specific folders) for an account.
    Returns a map of folder-name → sync result."
-  [imap-store conn writer account-id & {:keys [folders data-path]}]
+  [imap-store conn writer account-id & {:keys [folders data-path content-store]}]
   (let [folder-names (or folders (imap/list-folders imap-store))]
     (into {}
           (map (fn [fname]
                  (try
-                   [fname (sync-folder! imap-store conn writer account-id fname data-path)]
+                   [fname (sync-folder! imap-store conn writer account-id fname
+                                        data-path content-store)]
                    (catch Exception e
                      [fname {:type :error :error (.getMessage e)}]))))
           folder-names)))

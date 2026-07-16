@@ -8,7 +8,7 @@
 
 Local IMAP mirror with structured metadata in [datahike](https://github.com/replikativ/datahike), fulltext search in [scriptum](https://github.com/replikativ/scriptum) (Lucene), and atomic versioning via [yggdrasil](https://github.com/replikativ/yggdrasil).
 
-briefkasten syncs your IMAP mailbox to a local store where you can run datalog queries across structured metadata, fulltext search, and raw `.eml` files — all joinable in a single query. Yggdrasil provides atomic copy-on-write snapshots over both datahike and scriptum, enabling time-travel queries across the full mail archive.
+briefkasten syncs your IMAP mailbox to a local store where you can run datalog queries across structured metadata, fulltext search, and content-addressed raw MIME/attachment blobs. Yggdrasil provides atomic copy-on-write snapshots over datahike and scriptum, enabling time-travel queries across the mail archive.
 
 ## Architecture
 
@@ -24,8 +24,8 @@ IMAP Server (source of truth)
 └────┬──────────┬──────────┬──────────────────┘
      │          │          │
      ▼          ▼          ▼
- datahike    scriptum    .eml files
- (metadata)  (fulltext)  (raw RFC822)
+ datahike    scriptum    blob CAS
+ (metadata)  (fulltext)  (MIME + attachments)
      │          │
      └────┬─────┘
           ▼
@@ -35,7 +35,9 @@ IMAP Server (source of truth)
 
 - **datahike** — structured metadata: subject, from, to, date, flags, UIDs, threading headers. No body text (kept lean for performance).
 - **scriptum** — Lucene fulltext index over subject, from, to, and body text.
-- **.eml files** — raw RFC822 messages and extracted attachments on disk.
+- **blob CAS** — raw RFC822 messages and decoded attachments, addressed by
+  Datahike `:db.type/store-ref` content IDs. The default store is external so a
+  metadata replica does not eagerly download an entire mailbox.
 - **yggdrasil** — atomic composite versioning (datahike + scriptum branch/commit/snapshot together).
 
 ## Configuration
@@ -98,13 +100,20 @@ Initial sync of ~100k messages completes in ~90 minutes with <1.5GB RSS.
 ;; List recent messages
 (bk/list-messages acct "INBOX" :limit 20)
 
+;; Stable pagination for a windowed UI
+(bk/list-messages acct "INBOX" :limit 20 :offset 20)
+
 ;; Read a full message by UID
 (bk/read-message acct {:folder "INBOX" :uid 42})
+
+;; Raw RFC822 bytes and decoded attachment bytes resolve through the CAS
+(bk/raw-message-bytes acct {:folder "INBOX" :uid 42})
+(bk/attachment-bytes acct attachment-content-id)
 ```
 
-### Joint Datalog Queries (scriptum + datahike + eml)
+### Joint Datalog Queries (scriptum + datahike + content)
 
-The real power is running datalog queries that join across all three data sources. Clojure functions can be called from datalog where clauses:
+The real power is running datalog queries that join across all three data sources. Clojure functions can be called from datalog where clauses. The example below uses the legacy path cache; enable it with `:legacy-file-cache? true`. New integrations should resolve `:mail.message/raw-blob` through the account's `ContentStore` instead.
 
 ```clojure
 (require '[datahike.api :as d]

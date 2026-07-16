@@ -27,9 +27,9 @@
     ;; Use composite (not pullback) because datahike's default branch
     ;; is :db while scriptum uses "main" — different naming conventions.
     (yc/composite [dh-sys sc-sys]
-                  :name (str "briefkasten-" (name id))
-                  :branch :main
-                  :store-path (str data-path "/composite"))))
+                  {:name (str "briefkasten-" (name id))
+                   :branch :main
+                   :store-path (str data-path "/composite")})))
 
 (defn branch!
   "Create a branch on the composite system. Returns new CompositeSystem."
