@@ -193,10 +193,8 @@
   "Query UID→flags map for a folder.
    Returns {uid #{:seen :flagged ...}}."
   [db folder-eid]
-  ;; Pull flags after locating messages. On the current store-ref development
-  ;; branch a three-clause join through the cardinality-many flag attribute can
-  ;; omit a sibling value even though EAVT/pull contains it. Keeping the
-  ;; projection lookup on the entity path is both clearer and correct there.
+  ;; Locate message identities first, then pull their cardinality-many flags.
+  ;; This keeps the projection grouped naturally by message entity.
   (into {}
         (map (fn [[eid uid]]
                [uid (set (:mail.message/flags
@@ -215,11 +213,11 @@
   (when (seq uid-flags)
     (doseq [[uid desired] uid-flags]
       (when-let [eid (d/q '[:find ?m .
-                             :in $ ?folder ?uid
-                             :where
-                             [?m :mail.message/folder ?folder]
-                             [?m :mail.message/uid ?uid]]
-                           (d/db conn) folder-eid uid)]
+                            :in $ ?folder ?uid
+                            :where
+                            [?m :mail.message/folder ?folder]
+                            [?m :mail.message/uid ?uid]]
+                          (d/db conn) folder-eid uid)]
         (let [current (set (:mail.message/flags
                             (d/pull (d/db conn) [:mail.message/flags] eid)))
               txs (concat

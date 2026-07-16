@@ -24,9 +24,9 @@
       (when-not (.exists target)
         (.mkdirs (io/file root))
         (let [tmp (.toFile (Files/createTempFile (.toPath (io/file root))
-                                                ".briefkasten-blob-"
-                                                ".tmp"
-                                                (make-array FileAttribute 0)))]
+                                                 ".briefkasten-blob-"
+                                                 ".tmp"
+                                                 (make-array FileAttribute 0)))]
           (try
             (with-open [out (io/output-stream tmp)]
               (.write out ^bytes bytes))

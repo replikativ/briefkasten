@@ -2,11 +2,8 @@
 
  :deps {org.clojure/clojure            {:mvn/version "1.12.0"}
 
-        ;; Datahike for persistent storage
-        ;; store-ref blob support is currently developed in the sibling
-        ;; datahike checkout. Pin this back to the first release containing
-        ;; :db.type/store-ref before publishing briefkasten.
-        org.replikativ/datahike         {:local/root "../datahike"}
+        ;; Datahike for persistent storage and :db.type/store-ref reachability.
+        org.replikativ/datahike         {:mvn/version "0.8.1733"}
 
         ;; Scriptum — COW Lucene indices for fulltext search
         org.replikativ/scriptum         {:mvn/version "0.1.27"}
