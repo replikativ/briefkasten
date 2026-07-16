@@ -23,6 +23,12 @@
     :db/valueType   :db.type/string
     :db/cardinality :db.cardinality/one}
 
+   {:db/ident       :mail.account/uuid
+    :db/valueType   :db.type/uuid
+    :db/unique      :db.unique/identity
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Stable resource identity independent of display/config keys"}
+
    {:db/ident       :mail.account/imap-host
     :db/valueType   :db.type/string
     :db/cardinality :db.cardinality/one}
@@ -126,6 +132,11 @@
     :db/cardinality :db.cardinality/one
     :db/doc         "Relative path to raw .eml file from data-path"}
 
+   {:db/ident       :mail.message/raw-blob
+    :db/valueType   :db.type/store-ref
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Content-addressed raw RFC822 message bytes"}
+
    {:db/ident       :mail.message/has-attachments
     :db/valueType   :db.type/boolean
     :db/cardinality :db.cardinality/one
@@ -152,7 +163,12 @@
    {:db/ident       :mail.attachment/path
     :db/valueType   :db.type/string
     :db/cardinality :db.cardinality/one
-    :db/doc         "Relative path from data-path to attachment file"}])
+    :db/doc         "Relative path from data-path to attachment file"}
+
+   {:db/ident       :mail.attachment/blob
+    :db/valueType   :db.type/store-ref
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Content-addressed decoded attachment bytes"}])
 
 (def mail-schema
   "Complete mail schema for datahike."
@@ -173,8 +189,9 @@
 
 (defn account-entity
   "Build an account entity map for transacting."
-  [{:keys [id email imap-host imap-port smtp-host smtp-port]}]
+  [{:keys [id uuid email imap-host imap-port smtp-host smtp-port]}]
   (cond-> {:mail.account/id id}
+    uuid      (assoc :mail.account/uuid uuid)
     email     (assoc :mail.account/email email)
     imap-host (assoc :mail.account/imap-host imap-host)
     imap-port (assoc :mail.account/imap-port imap-port)
@@ -196,7 +213,7 @@
    folder-eid is the datahike entity ID of the parent folder."
   [{:keys [folder-eid uid message-id subject from to cc date
            flags size in-reply-to references
-           eml-path has-attachments]}]
+           eml-path raw-blob has-attachments]}]
   (cond-> {:mail.message/folder folder-eid
            :mail.message/uid    uid}
     message-id      (assoc :mail.message/message-id message-id)
@@ -210,14 +227,16 @@
     in-reply-to     (assoc :mail.message/in-reply-to in-reply-to)
     references      (assoc :mail.message/references references)
     eml-path        (assoc :mail.message/eml-path eml-path)
+    raw-blob        (assoc :mail.message/raw-blob raw-blob)
     (some? has-attachments) (assoc :mail.message/has-attachments has-attachments)))
 
 (defn attachment-entity
   "Build an attachment entity map for transacting.
    message-eid is the datahike entity ID of the parent message."
-  [{:keys [message-eid filename content-type size path]}]
+  [{:keys [message-eid filename content-type size path blob]}]
   (cond-> {:mail.attachment/message message-eid}
     filename     (assoc :mail.attachment/filename filename)
     content-type (assoc :mail.attachment/content-type content-type)
     size         (assoc :mail.attachment/size size)
-    path         (assoc :mail.attachment/path path)))
+    path         (assoc :mail.attachment/path path)
+    blob         (assoc :mail.attachment/blob blob)))

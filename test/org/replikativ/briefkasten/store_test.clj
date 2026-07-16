@@ -86,6 +86,14 @@
     (testing "message count"
       (is (= 2 (store/message-count (d/db *conn*) feid))))
 
+    (testing "message pages support an offset"
+      (let [page-1 (store/list-messages (d/db *conn*) feid :limit 1)
+            page-2 (store/list-messages (d/db *conn*) feid :limit 1 :offset 1)]
+        (is (= 1 (count page-1)))
+        (is (= 1 (count page-2)))
+        (is (not= (:mail.message/uid (first page-1))
+                  (:mail.message/uid (first page-2))))))
+
     (testing "read message by uid"
       (let [msg (store/read-message (d/db *conn*) feid {:uid 1})]
         (is (= "Hello" (:mail.message/subject msg)))
@@ -157,6 +165,7 @@
                                   [{:filename "report.pdf"
                                     :content-type "application/pdf"
                                     :size 12345
+                                    :blob (random-uuid)
                                     :path "attachments/INBOX/1/report.pdf"}
                                    {:filename "image.png"
                                     :content-type "image/png"
@@ -164,6 +173,9 @@
                                     :path "attachments/INBOX/1/image.png"}])
         (let [atts (store/get-attachments (d/db *conn*) msg-eid)]
           (is (= 2 (count atts)))
+          (is (uuid? (:mail.attachment/blob
+                      (first (filter #(= "report.pdf"
+                                         (:mail.attachment/filename %)) atts)))))
           (is (= #{"report.pdf" "image.png"}
                  (set (map :mail.attachment/filename atts))))))
 

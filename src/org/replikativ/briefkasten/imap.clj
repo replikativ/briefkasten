@@ -2,6 +2,7 @@
   "Thin IMAP wrapper over clojure-mail with SSL trust support."
   (:require [clojure-mail.core :as mail]
             [clojure-mail.message :as msg]
+            [org.replikativ.briefkasten.blob :as blob]
             [clojure.string :as str]
             [clojure.java.io :as io]
             [taoensso.trove :as trove])
@@ -151,6 +152,12 @@
       (.writeTo message os))
     path))
 
+(defn- store-eml!
+  [^javax.mail.Message message content-store]
+  (let [out (java.io.ByteArrayOutputStream.)]
+    (.writeTo message out)
+    (blob/put-bytes! content-store (.toByteArray out))))
+
 (defn- walk-multipart
   "Recursively walk a Multipart, collecting all leaf BodyParts."
   [^Multipart mp]
@@ -165,13 +172,12 @@
                  (conj parts bp)))))))
 
 (defn- extract-attachments!
-  "Extract file attachments from a message to disk.
-   Returns a vec of {:filename :content-type :size :path} or nil."
-  [^javax.mail.Message message ^String attach-dir uid]
+  "Extract file attachments to the legacy path and/or content store."
+  [^javax.mail.Message message attach-dir uid content-store]
   (try
     (let [content (.getContent message)]
       (when (instance? Multipart content)
-        (let [dir (str attach-dir "/" uid)
+        (let [dir (when attach-dir (str attach-dir "/" uid))
               attachments (->> (walk-multipart content)
                                (filter (fn [^Part part]
                                          (let [disp (.getDisposition part)]
@@ -181,14 +187,22 @@
                                                     (.getFileName part))))))
                                (mapv (fn [^Part part]
                                        (let [fname (or (.getFileName part) "unnamed")
-                                             fpath (str dir "/" fname)]
-                                         (io/make-parents fpath)
-                                         (io/copy (.getInputStream part) (io/file fpath))
-                                         {:filename     fname
-                                          :content-type (.getContentType part)
-                                          :size         (let [s (.getSize part)]
-                                                          (if (pos? s) (long s) -1))
-                                          :path         fpath}))))]
+                                             safe-fname (str/replace fname #"[\\/]" "_")
+                                             fpath (when dir (str dir "/" safe-fname))
+                                             bytes (when content-store
+                                                     (with-open [in (.getInputStream part)]
+                                                       (.readAllBytes in)))]
+                                         (when fpath
+                                           (io/make-parents fpath)
+                                           (io/copy (.getInputStream part) (io/file fpath)))
+                                         (cond-> {:filename fname
+                                                  :content-type (.getContentType part)
+                                                  :size (if bytes
+                                                          (long (alength ^bytes bytes))
+                                                          (let [s (.getSize part)]
+                                                            (if (pos? s) (long s) -1)))}
+                                           fpath (assoc :path fpath)
+                                           bytes (assoc :blob (blob/put-bytes! content-store bytes)))))))]
           (when (seq attachments)
             attachments))))
     (catch Exception _
@@ -198,7 +212,7 @@
 (defn- parse-message
   "Parse a javax.mail.Message into our message map format.
    When data-path and folder-name are provided, saves .eml and extracts attachments."
-  [^IMAPFolder folder message & {:keys [data-path folder-name]}]
+  [^IMAPFolder folder message & {:keys [data-path folder-name content-store]}]
   (try
     (let [uid (.getUID folder message)
           read (msg/read-message message)
@@ -208,10 +222,12 @@
                      (save-eml! message
                                 (str data-path "/eml/" folder-name)
                                 uid))
-          attachments (when data-path
+          raw-blob (when content-store (store-eml! message content-store))
+          attachments (when (or data-path content-store)
                         (extract-attachments! message
-                                              (str data-path "/attachments/" folder-name)
-                                              uid))]
+                                              (when data-path
+                                                (str data-path "/attachments/" folder-name))
+                                              uid content-store))]
       {:uid             uid
        :message-id      (:id read)
        :subject         (:subject read)
@@ -227,6 +243,7 @@
        :references      (when-let [hdrs (.getHeader message "References")]
                           (first hdrs))
        :eml-path        eml-path
+       :raw-blob        raw-blob
        :attachments     attachments
        :has-attachments (boolean (seq attachments))})
     (catch Exception e
@@ -269,7 +286,7 @@
 
 (defn- fetch-message-batch
   "Fetch a single batch of messages by UIDs. Opens/closes folder per batch."
-  [^IMAPStore store ^String folder-name uid-batch & {:keys [data-path]}]
+  [^IMAPStore store ^String folder-name uid-batch & {:keys [data-path content-store]}]
   (let [folder (open-folder store folder-name)]
     (try
       (let [uid-array (long-array uid-batch)
@@ -279,6 +296,7 @@
           (prefetch-full! folder non-nil))
         (mapv #(parse-message folder %
                               :data-path data-path
+                              :content-store content-store
                               :folder-name folder-name)
               non-nil))
       (finally
@@ -290,7 +308,7 @@
    For large UID sets, processes in batches with progress logging.
    Options:
      :data-path — base directory for .eml + attachment storage"
-  [^IMAPStore store ^String folder-name uids & {:keys [data-path]}]
+  [^IMAPStore store ^String folder-name uids & {:keys [data-path content-store]}]
   (when (seq uids)
     (let [total (count uids)
           batch-size 50
@@ -299,7 +317,8 @@
              result []]
         (if-let [batch (first remaining)]
           (let [parsed (fetch-message-batch store folder-name batch
-                                            :data-path data-path)
+                                            :data-path data-path
+                                            :content-store content-store)
                 done (+ (count result) (count parsed))]
             (when (> total batch-size)
               (trove/log! {:level :info, :id ::fetch-progress
@@ -320,7 +339,7 @@
      :data-path — base directory for .eml + attachment storage
      :batch-fn  — if provided, called with each batch of parsed messages
                    instead of accumulating. Returns total count."
-  [^IMAPStore store ^String folder-name & {:keys [data-path batch-fn]}]
+  [^IMAPStore store ^String folder-name & {:keys [data-path content-store batch-fn]}]
   (let [batch-size 50
         reopen-interval 20  ;; reopen folder every 1000 messages
         folder (open-folder store folder-name)
@@ -347,6 +366,7 @@
           (prefetch-full! cur-folder batch-array)
           (let [parsed (mapv #(parse-message cur-folder %
                                              :data-path data-path
+                                             :content-store content-store
                                              :folder-name folder-name)
                              batch-array)
                 done (+ processed (count parsed))]
