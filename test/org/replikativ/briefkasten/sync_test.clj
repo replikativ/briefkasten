@@ -294,3 +294,35 @@
           (is (contains? results "INBOX"))
           (is (contains? results "Sent"))
           (is (not (contains? results "Trash"))))))))
+
+(deftest interrupted-index-writes-and-deletes-are-retried
+  (let [messages (atom {"INBOX" {1 (make-msg 1 "Pineapple" "one")}})
+        state (atom {"INBOX" {:uidvalidity 100 :uidnext 2 :message-count 1}})
+        pull! #(sync/sync-folder! nil *conn* *writer* :test "INBOX" nil)
+        fail (fn [& _] (throw (ex-info "interrupted" {})))
+        counts #(let [db @*conn* eid (store/get-folder-eid db :test "INBOX")]
+                  [(store/message-count db eid)
+                   (count (index/search *writer* "pineapple" :account :test))
+                   (count (:mail.folder/unindexed (d/entity db eid)))])]
+    (with-mock-imap (make-mock-imap messages state)
+      (with-redefs [index/index-messages! fail] (is (thrown? Exception (pull!))))
+      (is (= [1 0 1] (counts)))
+      (with-redefs [index/commit! fail] (is (thrown? Exception (pull!))))
+      (dotimes [_ 2] (pull!) (is (= [1 1 0] (counts))))
+      (reset! messages {"INBOX" {}})
+      (with-redefs [index/delete-messages! fail] (is (thrown? Exception (pull!))))
+      (is (= [1 1 0] (counts)))
+      (dotimes [_ 2] (pull!) (is (= [0 0 0] (counts)))))))
+
+(deftest a-failed-first-sync-still-pins-the-uid-namespace
+  (let [messages (atom {"INBOX" {1 (make-msg 1 "Pineapple" "one")}})
+        state (atom {"INBOX" {:uidvalidity 100 :uidnext 2 :message-count 1}})
+        pull! #(sync/sync-folder! nil *conn* *writer* :test "INBOX" nil)]
+    (with-mock-imap (make-mock-imap messages state)
+      (with-redefs [index/index-messages! (fn [& _] (throw (ex-info "interrupted" {})))]
+        (is (thrown? Exception (pull!))))
+      (swap! state assoc-in ["INBOX" :uidvalidity] 200)
+      (reset! messages {"INBOX" {1 (make-msg 1 "Apricot" "two")}})
+      (is (= :full-resync (:type (pull!))))
+      (is (empty? (index/search *writer* "pineapple" :account :test)))
+      (is (= 1 (count (index/search *writer* "apricot" :account :test)))))))

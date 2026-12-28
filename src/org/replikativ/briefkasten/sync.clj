@@ -26,17 +26,27 @@
 ;; Batch Store+Index Helper
 ;; ============================================================================
 
-(defn- store-and-index-batch!
-  "Store a batch of parsed messages in datahike + scriptum.
+(defn- acknowledge! [conn folder-eid uids]
+  (when (seq uids)
+    (d/transact conn (mapv #(vector :db/retract folder-eid :mail.folder/unindexed %) uids))))
+
+(defn- publish-index! [conn folder-eid writer account-id folder-name messages]
+  (index/index-messages! writer account-id folder-name messages)
+  (index/commit! writer (str "batch " folder-name))
+  (acknowledge! conn folder-eid (map :uid messages)))
+
+(defn ingest-batch!
+  "Store new parsed messages with distinct, previously unseen UIDs under one folder writer.
    Messages and their attachments are transacted together in a single
    transaction to reduce overhead."
   [conn folder-eid writer account-id folder-name messages]
   (let [valid (vec (remove :error messages))
         errors (count (filter :error messages))]
     (when (seq valid)
-      (store/store-messages-with-attachments! conn folder-eid valid)
-      (index/index-messages! writer account-id folder-name valid)
-      (index/commit! writer (str "batch " folder-name)))
+      (store/store-messages-with-attachments!
+        conn folder-eid valid
+        (mapv #(vector :db/add folder-eid :mail.folder/unindexed (:uid %)) valid))
+      (publish-index! conn folder-eid writer account-id folder-name valid))
     {:stored (count valid) :errors errors}))
 
 ;; ============================================================================
@@ -62,7 +72,7 @@
                                               (set uid-batch)
                                               :data-path data-path
                                               :content-store content-store)
-                {:keys [stored errors]} (store-and-index-batch!
+                {:keys [stored errors]} (ingest-batch!
                                          conn folder-eid writer
                                          account-id folder-name messages)
                 done (+ total-stored stored)
@@ -79,9 +89,12 @@
   "Remove locally-cached messages that were deleted on the server."
   [conn folder-eid writer account-id folder-name deleted-uids]
   (when (seq deleted-uids)
-    (let [retracted (store/retract-messages! conn folder-eid deleted-uids)]
-      (index/delete-messages! writer account-id folder-name deleted-uids)
-      {:retracted (or retracted 0)})))
+    ;; Keep the metadata as a retry record until the deletion is durable.
+    (index/delete-messages! writer account-id folder-name deleted-uids)
+    (index/commit! writer (str "delete " folder-name))
+    (acknowledge! conn folder-eid
+                  (set/intersection deleted-uids (set (:mail.folder/unindexed (d/entity @conn folder-eid)))))
+    {:retracted (or (store/retract-messages! conn folder-eid deleted-uids) 0)}))
 
 (defn- apply-flag-updates!
   "Sync flag changes from server to local cache."
@@ -114,7 +127,7 @@
   (let [total-stored (atom 0)
         total-errors (atom 0)
         batch-fn (fn [parsed-batch]
-                   (let [{:keys [stored errors]} (store-and-index-batch!
+                   (let [{:keys [stored errors]} (ingest-batch!
                                                   conn folder-eid writer
                                                   account-id folder-name
                                                   (vec parsed-batch))]
@@ -138,8 +151,10 @@
   "Full resync: retract all local, re-fetch everything in single pass.
    Called when UIDVALIDITY changes."
   [imap-store conn folder-eid writer account-id folder-name data-path content-store]
+  (index/delete-folder! writer account-id folder-name)
+  (index/commit! writer (str "reset " folder-name))
+  (acknowledge! conn folder-eid (:mail.folder/unindexed (d/entity @conn folder-eid)))
   (let [retracted (store/retract-folder-messages! conn folder-eid)]
-    (index/delete-folder! writer account-id folder-name)
     (let [result (initial-sync! imap-store conn folder-eid writer
                                 account-id folder-name data-path content-store)]
       (assoc result
@@ -162,6 +177,15 @@
                                   :deleted (count deleted), :existing (count existing)}
                            :msg (format "[%s] diff: %d new, %d deleted, %d existing"
                                         folder-name (count new) (count deleted) (count existing))})
+            ;; IMAP UIDs are immutable within one UIDVALIDITY. Retry only the
+            ;; index write, since the message and its attachments already exist.
+            pending (set/intersection existing (set (:mail.folder/unindexed (d/entity db folder-eid))))
+            _ (doseq [batch (partition-all 50 pending)]
+                (let [messages (imap/fetch-messages imap-store folder-name (set batch)
+                                                    :data-path data-path :content-store content-store)]
+                  (when-not (and (= (set batch) (set (map :uid messages))) (not-any? :error messages))
+                    (throw (ex-info "Incomplete index repair" {:folder folder-name})))
+                  (publish-index! conn folder-eid writer account-id folder-name messages)))
             new-result (apply-new-messages! imap-store conn folder-eid writer
                                             account-id folder-name new data-path content-store)
             del-result (apply-deletions! conn folder-eid writer
@@ -185,17 +209,19 @@
         needs-full-resync? (and (:uidvalidity local-state)
                                 (not= (:uidvalidity local-state)
                                       (:uidvalidity remote-state)))
+        ;; Even a failed first batch belongs to one UID namespace.
+        _ (when-not (:uidvalidity local-state)
+            (d/transact conn [[:db/add folder-eid :mail.folder/uidvalidity (:uidvalidity remote-state)]]))
         result (if needs-full-resync?
                  (full-resync! imap-store conn folder-eid writer
                                account-id folder-name data-path content-store)
                  (incremental-sync! imap-store conn folder-eid writer
                                     account-id folder-name data-path content-store))]
+    (index/commit! writer (str "sync " folder-name))
     ;; Update sync state
     (store/update-folder-sync-state! conn folder-eid
                                      {:uidvalidity (:uidvalidity remote-state)
                                       :uidnext     (:uidnext remote-state)})
-    ;; Commit scriptum index
-    (index/commit! writer (str "sync " folder-name))
     (assoc result :folder folder-name)))
 
 (defn sync-account!

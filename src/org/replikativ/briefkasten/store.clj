@@ -84,24 +84,24 @@
       (d/transact conn entities))))
 
 (defn store-messages-with-attachments!
-  "Transact messages and their attachments in a single transaction.
-   Uses tempids to link attachments to their parent messages."
-  [conn folder-eid messages]
-  (when (seq messages)
-    (let [tx-data (into []
-                        (mapcat
-                         (fn [msg]
-                           (let [tempid (str "msg-" (:uid msg))
-                                 msg-entity (assoc (schema/message-entity
-                                                    (assoc msg :folder-eid folder-eid))
-                                                   :db/id tempid)
-                                 att-entities (when (seq (:attachments msg))
-                                                (mapv #(schema/attachment-entity
-                                                        (assoc % :message-eid tempid))
-                                                      (:attachments msg)))]
-                             (cons msg-entity att-entities))))
-                        messages)]
-      (d/transact conn tx-data))))
+  "Transact messages, attachments and optional sync bookkeeping atomically."
+  ([conn folder-eid messages] (store-messages-with-attachments! conn folder-eid messages []))
+  ([conn folder-eid messages extra-tx]
+   (when (seq messages)
+     (let [tx-data (into []
+                         (mapcat
+                          (fn [msg]
+                            (let [tempid (str "msg-" (:uid msg))
+                                  msg-entity (assoc (schema/message-entity
+                                                     (assoc msg :folder-eid folder-eid))
+                                                    :db/id tempid)
+                                  att-entities (when (seq (:attachments msg))
+                                                 (mapv #(schema/attachment-entity
+                                                         (assoc % :message-eid tempid))
+                                                       (:attachments msg)))]
+                              (cons msg-entity att-entities))))
+                         messages)]
+       (d/transact conn (into tx-data extra-tx))))))
 
 (defn retract-messages!
   "Retract messages by UIDs (for server-side deletions).
