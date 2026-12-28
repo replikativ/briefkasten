@@ -193,3 +193,20 @@
     (let [folders (store/list-folders (d/db *conn*) :test-account)]
       (is (= 2 (count folders)))
       (is (= #{"INBOX" "Sent"} (set (map :name folders)))))))
+
+(deftest newest-page-is-bounded-and-stable-across-ties
+  (let [folder (store/get-or-create-folder! *conn* :test-account "INBOX")
+        other (store/get-or-create-folder! *conn* :test-account "Other")]
+    (store/store-messages! *conn* folder
+                           (for [uid (range 1 122)]
+                             {:uid uid :date (java.util.Date. (long (mod uid 4)))}))
+    (store/store-messages! *conn* other [{:uid 500 :date (java.util.Date.)}])
+    (let [db @*conn*
+          calls (atom 0)
+          pull d/pull]
+      (with-redefs [d/pull (fn [& args] (swap! calls inc) (apply pull args))]
+        (is (= [111 107 103] (mapv :mail.message/uid
+                                   (store/list-messages db folder :limit 3 :offset 2))))
+        (is (= 3 @calls)))
+      (is (empty? (store/list-messages db folder :limit 0)))
+      (is (empty? (store/list-messages db folder :offset 121))))))

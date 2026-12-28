@@ -310,6 +310,9 @@
       (with-redefs [index/commit! fail] (is (thrown? Exception (pull!))))
       (dotimes [_ 2] (pull!) (is (= [1 1 0] (counts))))
       (reset! messages {"INBOX" {}})
+      (is (thrown-with-msg? Exception #"Incomplete UID listing" (pull!)))
+      (is (= [1 1 0] (counts)))
+      (swap! state assoc-in ["INBOX" :message-count] 0)
       (with-redefs [index/delete-messages! fail] (is (thrown? Exception (pull!))))
       (is (= [1 1 0] (counts)))
       (dotimes [_ 2] (pull!) (is (= [0 0 0] (counts)))))))
@@ -326,3 +329,35 @@
       (is (= :full-resync (:type (pull!))))
       (is (empty? (index/search *writer* "pineapple" :account :test)))
       (is (= 1 (count (index/search *writer* "apricot" :account :test)))))))
+
+(deftest no-completion-marker-across-partial-refresh
+  (let [messages (atom {"INBOX" {1 (make-msg 1 "Original" "one")}})
+        state (atom {"INBOX" {:uidvalidity 100 :uidnext 2 :message-count 1}})
+        pull! #(sync/sync-folder! nil *conn* *writer* :test "INBOX" nil)
+        completed? #(some? (:last-sync (store/get-folder-sync-state @*conn* :test "INBOX")))]
+    (with-mock-imap (make-mock-imap messages state)
+      (pull!)
+      (is (completed?))
+      (swap! messages assoc-in ["INBOX" 2] (make-msg 2 "New" "two"))
+      (swap! state assoc "INBOX" {:uidvalidity 100 :uidnext 3 :message-count 2})
+      (doseq [reply [[] [{:uid 2 :error "parse"}] [(make-msg 3 "Wrong" "three")]]]
+        (with-redefs [org.replikativ.briefkasten.imap/fetch-messages (constantly reply)]
+          (is (thrown? Exception (pull!))))
+        (is (not (completed?))))
+      (with-redefs [org.replikativ.briefkasten.imap/fetch-flags (constantly {})]
+        (is (thrown? Exception (pull!))))
+      (is (not (completed?)))
+      (pull!)
+      (is (completed?))
+      (let [commit! index/commit!]
+        (with-redefs [index/commit! (fn [& args]
+                                      (apply commit! args)
+                                      (swap! state assoc-in ["INBOX" :uidvalidity] 200))]
+          (is (thrown? Exception (pull!)))))
+      (is (not (completed?)))
+      (reset! messages {"INBOX" {1 (make-msg 1 "Replacement" "third")
+                                 2 (make-msg 2 "Second" "fourth")}})
+      (is (= :full-resync (:type (pull!))))
+      (is (completed?))
+      (is (empty? (index/search *writer* "original" :account :test)))
+      (is (= [1] (mapv :uid (index/search *writer* "replacement" :account :test)))))))

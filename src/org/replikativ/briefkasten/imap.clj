@@ -251,27 +251,18 @@
         {:uid uid :error (.getMessage e)}))))
 
 (defn fetch-uids
-  "Get all UIDs in a folder. Returns a set of longs.
-   Uses FetchProfile to bulk-prefetch UIDs in a single IMAP command."
+  "Collect UIDs for the diff without allocating a whole-folder Message array."
   [^IMAPStore store ^String folder-name]
   (let [folder (open-folder store folder-name)]
     (try
-      (let [msgs (.getMessages folder)
-            total (alength msgs)
-            _ (trove/log! {:level :info, :id ::prefetch-uids
-                           :data {:folder folder-name, :count total}
-                           :msg (format "[%s] prefetching UIDs for %d messages..." folder-name total)})
-            ;; Bulk-prefetch UIDs — single IMAP FETCH command instead of N round-trips
-            fp (FetchProfile.)]
-        (.add fp UIDFolder$FetchProfileItem/UID)
-        (.fetch ^IMAPFolder folder msgs fp)
-        (let [uids (set (map #(.getUID ^IMAPFolder folder %) msgs))]
-          (trove/log! {:level :info, :id ::uids-fetched
-                       :data {:folder folder-name, :count (count uids)}
-                       :msg (format "[%s] got %d UIDs" folder-name (count uids))})
-          uids))
-      (finally
-        (.close folder false)))))
+      (let [total (.getMessageCount folder)
+            fp (doto (FetchProfile.) (.add UIDFolder$FetchProfileItem/UID))]
+        (reduce (fn [uids start]
+                  (let [msgs (.getMessages folder (int (inc start)) (int (min total (+ start 500))))]
+                    (.fetch folder msgs fp)
+                    (into uids (map #(.getUID folder %)) msgs)))
+                #{} (range 0 total 500)))
+      (finally (.close folder false)))))
 
 (defn- prefetch-full!
   "Prefetch envelope + flags + full MIME content in bulk."
@@ -340,43 +331,35 @@
      :batch-fn  — if provided, called with each batch of parsed messages
                    instead of accumulating. Returns total count."
   [^IMAPStore store ^String folder-name & {:keys [data-path content-store batch-fn]}]
-  (let [batch-size 50
-        reopen-interval 20  ;; reopen folder every 1000 messages
-        folder (open-folder store folder-name)
-        total (.getMessageCount folder)]
-    (.close folder false)
-    (trove/log! {:level :info, :id ::fetch-all
-                 :data {:folder folder-name, :count total}
-                 :msg (format "[%s] %d messages to fetch (full MIME)" folder-name total)})
+  (let [total (:message-count (fetch-folder-state store folder-name))]
     (loop [offset 0
-           processed 0
-           ^IMAPFolder folder (open-folder store folder-name)
-           batches-since-reopen 0]
+           result []]
       (if (>= offset total)
-        (do (.close folder false) processed)
-        (let [;; Reopen folder periodically to release cached MIME content
-              [^IMAPFolder cur-folder reopen-count]
-              (if (>= batches-since-reopen reopen-interval)
-                (do (.close folder false)
-                    [(open-folder store folder-name) 0])
-                [folder batches-since-reopen])
-              all-msgs (.getMessages cur-folder)
-              end (min (+ offset batch-size) total)
-              batch-array (java.util.Arrays/copyOfRange all-msgs offset end)]
-          (prefetch-full! cur-folder batch-array)
-          (let [parsed (mapv #(parse-message cur-folder %
-                                             :data-path data-path
-                                             :content-store content-store
-                                             :folder-name folder-name)
-                             batch-array)
-                done (+ processed (count parsed))]
-            (trove/log! {:level :info, :id ::fetch-all-progress
-                         :data {:folder folder-name, :done done, :total total}
-                         :msg (format "[%s] fetched %d/%d (%.0f%%)"
-                                      folder-name done total
-                                      (* 100.0 (/ done (max 1 total))))})
-            (when batch-fn (batch-fn parsed))
-            (recur end done cur-folder (inc reopen-count))))))))
+        (if batch-fn offset result)
+        ;; Reopen every 1000 messages to release cached MIME content. Only
+        ;; request the current range of message handles, even in large folders.
+        (let [folder (open-folder store folder-name)
+              end (min total (+ offset 1000))
+              next-result
+              (try
+                (reduce (fn [acc start]
+                          (let [batch (.getMessages ^IMAPFolder folder (int (inc start)) (int (min end (+ start 50))))]
+                            (prefetch-full! folder batch)
+                            (let [parsed (mapv #(parse-message folder %
+                                                               :data-path data-path
+                                                               :content-store content-store
+                                                               :folder-name folder-name)
+                                               batch)]
+                              (if batch-fn
+                                (do (batch-fn parsed) acc)
+                                (into acc parsed)))))
+                        result (range offset end 50))
+                (finally (.close folder false)))]
+          (recur end next-result))))))
+
+;; ============================================================================
+;; Flag Operations
+;; ============================================================================
 
 (defn fetch-flags
   "Fetch only flags for UIDs (lighter than full message fetch).
@@ -385,14 +368,14 @@
   (when (seq uids)
     (let [folder (open-folder store folder-name)]
       (try
-        (let [uid-array (long-array (sort uids))
-              msgs (.getMessagesByUID ^IMAPFolder folder uid-array)]
-          (into {}
-                (comp (remove nil?)
-                      (map (fn [m]
-                             [(.getUID ^IMAPFolder folder m)
-                              (imap-flags->keywords m)])))
-                msgs))
+        (let [fp (doto (FetchProfile.) (.add FetchProfile$Item/FLAGS))]
+          (reduce (fn [flags batch]
+                    (let [msgs (into-array javax.mail.Message
+                                           (remove nil? (.getMessagesByUID ^IMAPFolder folder (long-array batch))))]
+                      (when (pos? (alength msgs))
+                        (.fetch folder msgs fp))
+                      (into flags (map (fn [m] [(.getUID folder m) (imap-flags->keywords m)])) msgs)))
+                  {} (partition-all 500 (sort uids))))
         (finally
           (.close folder false))))))
 

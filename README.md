@@ -18,7 +18,17 @@ their index entries without duplicating attachment metadata. Deletions commit
 to the index before local metadata is removed. The first sync records the
 UID namespace before storing messages. These guarantees apply to new batches.
 Rebuild older inconsistent caches separately. Readers needing a consistent
-snapshot must wait for a successful sync with no fetch errors before versioning.
+snapshot must wait for a successful sync before versioning. During refresh
+the folder has no `:last-sync` marker. Failed fetches, incomplete listings,
+uncommitted index work and changes to folder state prevent publication.
+Retry the folder to reconcile. Read from one immutable database value when
+checking the marker and selecting messages. Live stores still change in place.
+
+Folder listings keep only the requested prefix of date and UID keys while
+scanning membership. Equal dates sort by descending UID. Initial IMAP reads
+request 50 message handles at a time. Incremental sync still holds UID sets
+and flag maps proportional to folder size. Deleting current metadata and
+index entries does not purge historical versions or unreferenced blobs.
 
 ## Architecture
 

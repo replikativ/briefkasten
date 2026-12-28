@@ -233,27 +233,29 @@
 ;; ============================================================================
 
 (defn list-messages
-  "List messages in a folder from the local cache.
-   Options: :limit :offset :order (default newest-first)
-   Returns vector of message maps."
+  "Newest first, breaking date ties by UID. Scan folder membership while
+   retaining at most offset + limit keys. Pull only the requested page."
   [db folder-eid & {:keys [limit offset] :or {limit 50 offset 0}}]
-  (let [results (d/q '[:find [(pull ?m [:mail.message/uid
-                                        :mail.message/message-id
-                                        :mail.message/subject
-                                        :mail.message/from
-                                        :mail.message/date
-                                        :mail.message/flags
-                                        :mail.message/size]) ...]
-                       :in $ ?folder
-                       :where
-                       [?m :mail.message/folder ?folder]]
-                     db folder-eid)]
-    (->> results
-         (sort-by #(or (:mail.message/date %) (java.util.Date. 0))
-                  #(compare %2 %1))
-         (drop offset)
-         (take limit)
-         vec)))
+  (when-not (and (nat-int? limit) (nat-int? offset))
+    (throw (ex-info "Invalid message page" {})))
+  (let [n (+ offset limit)
+        add (fn [page {:keys [e]}]
+              (let [msg (d/entity db e)
+                    date (:mail.message/date msg)
+                    key [(if date (.getTime ^java.util.Date date) 0)
+                         (:mail.message/uid msg) e]
+                    next-page (conj page key)]
+                (if (> (count next-page) n)
+                  (disj next-page (first next-page))
+                  next-page)))
+        page (when (pos? limit)
+               (reduce add (sorted-set) (d/datoms db :avet :mail.message/folder folder-eid)))]
+    (mapv (fn [[_ _ eid]]
+            (d/pull db [:mail.message/uid :mail.message/message-id
+                        :mail.message/subject :mail.message/from
+                        :mail.message/date :mail.message/flags :mail.message/size]
+                    eid))
+          (drop offset (when page (rseq page))))))
 
 (defn read-message
   "Get a full message by UID or Message-ID.
