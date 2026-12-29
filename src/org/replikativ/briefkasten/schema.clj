@@ -64,6 +64,11 @@
     :db/valueType   :db.type/long
     :db/cardinality :db.cardinality/one}
 
+   {:db/ident       :mail.folder/unindexed
+    :db/valueType   :db.type/long
+    :db/cardinality :db.cardinality/many
+    :db/doc         "UIDs stored locally whose index commit has not been acknowledged"}
+
    {:db/ident       :mail.folder/last-sync
     :db/valueType   :db.type/instant
     :db/cardinality :db.cardinality/one}])
